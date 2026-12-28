@@ -1,0 +1,38 @@
+// Unofficial Marrow port of Elytra Pitch (MIT).
+// Not made by, endorsed by, or affiliated with the upstream authors.
+// Upstream: https://github.com/kennethsible/elytrapitch
+Mod {
+    id: "elytrapitch"
+    name: "Elytra Pitch (Unofficial Marrow Port)"
+    version: "0.0.1"
+    description: "A flight HUD for elytra that shows your pitch, with pitch lock and snap keys. Unofficial Marrow port of Elytra Pitch."
+    side: .Client
+    sdk: "^0.3.18"
+    mc: ["26.4.1"]
+    license: "MIT"
+    authors: ["G9Pedro", "FatalFlare (upstream)"]
+    repo: "https://github.com/G9Pedro/marrow-elytrapitch"
+    homepage: "https://github.com/G9Pedro/marrow-elytrapitch"
+    issues: "https://github.com/G9Pedro/marrow-elytrapitch/issues"
+    icon: "assets/elytrapitch/icon.png"
+    // .Render is only for reading the camera perspective.
+    caps: [.WorldRead, .Input, .InputWrite, .Hud, .Assets, .Save, .Render]
+    hooks: [.ClientTick, .Hud2d, .ScreenLifecycle, .ConfigReload, .Shutdown]
+    keybinds: [
+        Keybind { id: "elytrapitch:toggle_hud", category: "elytrapitch:main", default_key: 72, context: .InGame },
+        Keybind { id: "elytrapitch:lock_pitch", category: "elytrapitch:main", context: .InGame },
+        Keybind { id: "elytrapitch:ascend", category: "elytrapitch:main", context: .InGame },
+        Keybind { id: "elytrapitch:descend", category: "elytrapitch:main", context: .InGame },
+        Keybind { id: "elytrapitch:glide", category: "elytrapitch:main", context: .InGame }
+    ]
+    has_config_screen: true
+    client_config: [
+        "screenPositionFP", "optimalIndicatorFP", "textColorFP", "textShadowFP", "hudDelimiterFP", "showYawFP",
+        "showAltitudeFP", "showVelocityFP", "showDirectionFP", "showDurabilityFP", "showElytraItemFP",
+        "screenPositionTP", "optimalIndicatorTP", "textColorTP", "textShadowTP", "hudDelimiterTP", "showYawTP",
+        "showAltitudeTP", "showVelocityTP", "showDirectionTP", "showDurabilityTP", "showElytraItemTP",
+        "ascendAngle", "descendAngle", "glideAngle", "indicatorWidth", "durabilityThreshold",
+        "durabilityPercentage", "messageColor", "boldMessage"
+    ]
+    deps: []
+}

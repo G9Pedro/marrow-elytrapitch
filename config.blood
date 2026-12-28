@@ -1,0 +1,159 @@
+namespace elytrapitch
+
+// Upstream's options, with its names and defaults, and the settings screen.
+
+/// How the HUD looks in one camera view.
+pub struct Look {
+    /// `0` bottom, `1` middle, `2` top.
+    pub place: u8
+    pub indicator: bool
+    pub rgba: u32
+    pub shadow: bool
+    /// The delimiter with its spaces around it.
+    pub gap: str
+    pub yaw: bool
+    pub altitude: bool
+    pub velocity: bool
+    pub direction: bool
+    pub durability: bool
+    pub item: bool
+}
+
+pub struct Settings {
+    pub first: Look
+    pub third: Look
+    pub ascend: f32
+    pub descend: f32
+    pub glide: f32
+    pub width: i32
+    pub threshold: f32
+    pub percent: bool
+    /// The durability warning as a text component.
+    pub warning: str
+}
+
+/// `RRGGBB`, with or without `#` in front.
+pub fn rgb(text: str, fallback: u32) -> u32 {
+    let raw: [u8] = text
+    let from: u64 = if raw.len() == 7u64 && raw[0u64] == 35u8 { 1u64 } else { 0u64 }
+    if raw.len() - from != 6u64 {
+        return fallback
+    }
+    let out: u32 = 0u32
+    for i in from..raw.len() {
+        let .Some(d) = std.enc.hex_nibble(raw[i]) else { return fallback }
+        out = out * 16u32 + d.to_u32()
+    }
+    out
+}
+
+priv fn hex6(value: u32) -> str {
+    let digits: str = "0123456789ABCDEF"
+    let raw: [u8] = digits
+    let out: str = "#"
+    for i in 0u32..6u32 {
+        let d: u64 = ((value >> (20u32 - 4u32 * i)) & 15u32).to_u64()
+        out.push("${digits[d..d + 1u64]}")
+    }
+    out
+}
+
+priv fn angle(key: str, preset: f32) -> f32 needs { marrow.Save } {
+    let value: f32 = marrow.cfg_f32(key, preset)
+    if value >= -90.0f32 && value <= 90.0f32 { value } else { preset }
+}
+
+priv fn place(key: str, preset: u8) -> u8 needs { marrow.Save } {
+    let value: str = marrow.Save.cfg_get(key, "")
+    if value == "BOTTOM_CENTER" { return 0u8 }
+    if value == "MIDDLE_CENTER" { return 1u8 }
+    if value == "TOP_CENTER" { return 2u8 }
+    preset
+}
+
+priv fn look(view: str, preset: u8) -> Look needs { marrow.Save } {
+    let delimiter: str = marrow.Save.cfg_get("hudDelimiter$view", "")
+    Look {
+        place: place("screenPosition$view", preset)
+        indicator: marrow.cfg_bool("optimalIndicator$view", true)
+        rgba: (rgb(marrow.Save.cfg_get("textColor$view", ""), 0xFFFFFFu32) << 8u32) | 0xFFu32
+        shadow: marrow.cfg_bool("textShadow$view", true)
+        gap: if delimiter.len() == 0u64 { " " } else { " $delimiter " }
+        yaw: marrow.cfg_bool("showYaw$view", false)
+        altitude: marrow.cfg_bool("showAltitude$view", false)
+        velocity: marrow.cfg_bool("showVelocity$view", false)
+        direction: marrow.cfg_bool("showDirection$view", false)
+        durability: marrow.cfg_bool("showDurability$view", false)
+        item: marrow.cfg_bool("showElytraItem$view", false)
+    }
+}
+
+pub fn load_settings() -> Settings needs { marrow.Save } {
+    let color: str = hex6(rgb(marrow.Save.cfg_get("messageColor", ""), 0xBE0000u32))
+    let bold: str = if marrow.cfg_bool("boldMessage", true) { "true" } else { "false" }
+    Settings {
+        first: look("FP", 0u8)
+        third: look("TP", 1u8)
+        ascend: angle("ascendAngle", -40.0f32)
+        descend: angle("descendAngle", 40.0f32)
+        glide: angle("glideAngle", 0.0f32)
+        width: marrow.cfg_f32("indicatorWidth", 5.0f32).to_i32()
+        threshold: marrow.cfg_f32("durabilityThreshold", 0.05f32)
+        percent: marrow.cfg_bool("durabilityPercentage", true)
+        warning: "{\"translate\":\"elytrapitch.message.durability\",\"fallback\":\"Elytra Durability Warning\",\"color\":\"$color\",\"bold\":$bold}"
+    }
+}
+
+priv fn option(mut menu: Menu, key: str, kind: content.CfgKind, preset: str, low: i64, high: i64) needs { marrow.Save } {
+    let choices: Vec<str> = Vec.new<str>()
+    if kind == content.CfgKind.Enum {
+        choices.push("BOTTOM_CENTER")
+        choices.push("MIDDLE_CENTER")
+        choices.push("TOP_CENTER")
+    }
+    content.CfgSchema.add(mut menu.schema, content.CfgField {
+        key: key.clone(), label: "text.autoconfig.elytrapitch.option.$key", comment: "", scope: .Client, kind,
+        min_i: low, max_i: high, min_f: low.to_f64(), max_f: high.to_f64(),
+        def_str: preset.clone(), choices: move choices,
+    })
+    menu.store.values.push(marrow.Save.cfg_get(key, preset))
+}
+
+priv fn switch(mut menu: Menu, key: str, preset: str) needs { marrow.Save } {
+    option(mut menu, key, content.CfgKind.Bool, preset, 0i64, 0i64)
+}
+
+priv fn view_options(mut menu: Menu, view: str, preset: str) needs { marrow.Save } {
+    option(mut menu, "screenPosition$view", content.CfgKind.Enum, preset, 0i64, 0i64)
+    switch(mut menu, "optimalIndicator$view", "true")
+    option(mut menu, "textColor$view", content.CfgKind.Str, "FFFFFF", 0i64, 0i64)
+    switch(mut menu, "textShadow$view", "true")
+    option(mut menu, "hudDelimiter$view", content.CfgKind.Str, "", 0i64, 0i64)
+    switch(mut menu, "showYaw$view", "false")
+    switch(mut menu, "showAltitude$view", "false")
+    switch(mut menu, "showVelocity$view", "false")
+    switch(mut menu, "showDirection$view", "false")
+    switch(mut menu, "showDurability$view", "false")
+    switch(mut menu, "showElytraItem$view", "false")
+}
+
+pub fn menu_new() -> Menu needs { marrow.Save } {
+    let schema: content.CfgSchema = content.CfgSchema.new()
+    let store: content.CfgStore = content.CfgStore.from_schema(schema)
+    let menu: Menu = Menu {
+        ui: kit_vanilla.ConfigScreenState.new("elytrapitch.cfg", "text.autoconfig.elytrapitch.title")
+        schema: move schema
+        store: move store
+    }
+    view_options(mut menu, "FP", "BOTTOM_CENTER")
+    view_options(mut menu, "TP", "MIDDLE_CENTER")
+    option(mut menu, "ascendAngle", content.CfgKind.Int, "-40", -90i64, 90i64)
+    option(mut menu, "descendAngle", content.CfgKind.Int, "40", -90i64, 90i64)
+    option(mut menu, "glideAngle", content.CfgKind.Int, "0", -90i64, 90i64)
+    option(mut menu, "indicatorWidth", content.CfgKind.Int, "5", 0i64, 45i64)
+    option(mut menu, "durabilityThreshold", content.CfgKind.Float, "0.05", 0i64, 1i64)
+    switch(mut menu, "durabilityPercentage", "true")
+    option(mut menu, "messageColor", content.CfgKind.Str, "BE0000", 0i64, 0i64)
+    switch(mut menu, "boldMessage", "true")
+    menu
+}

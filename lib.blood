@@ -1,0 +1,341 @@
+namespace elytrapitch
+
+// A flight HUD that shows the pitch, with pitch lock and snap keys.
+// Written new in Blood after the behaviour of kennethsible/elytrapitch (MIT).
+// The line of the HUD is built in the client tick; a frame only draws it.
+
+pub const SETTINGS_SCREEN: u16 = 0x4550u16
+
+priv const CHEST_SLOT: u16 = 38u16
+/// Ticks between two durability warnings. The action bar keeps a message for 60.
+priv const WARN_EVERY: u32 = 10u32
+/// Ticks the warning waits after a message of our own, so that it can be read.
+priv const WARN_AFTER_MESSAGE: u32 = 40u32
+
+pub struct State {
+    pub settings: Option<Settings>
+    pub hud_off: bool
+    pub locked: bool
+    /// The lock has taken the pitch of this flight.
+    pub in_flight: bool
+    pub locked_pitch: f32
+    pub warn_wait: u32
+    /// Position on the last tick of this flight, for the speed.
+    pub from: Option<marrow.Vec3d>
+    /// What the HUD shows. Empty when it shows nothing.
+    pub line: str
+    pub place: u8
+    pub rgba: u32
+    pub shadow: bool
+    pub item: marrow.ItemView
+    pub menu: Option<Menu>
+}
+
+pub struct Menu {
+    pub ui: kit_vanilla.ConfigScreenState
+    pub schema: content.CfgSchema
+    pub store: content.CfgStore
+}
+
+/// The keys pressed since the last tick.
+priv struct Keys {
+    priv hud: bool
+    priv lock: bool
+    priv ascend: bool
+    priv descend: bool
+    priv glide: bool
+}
+
+pub fn new_state() -> State {
+    State {
+        settings: .None, hud_off: false, locked: false, in_flight: false, locked_pitch: 0.0f32, warn_wait: 0u32,
+        from: .None, line: "", place: 0u8, rgba: 0u32, shadow: false, item: marrow.item_view_empty(), menu: .None,
+    }
+}
+
+priv fn claim() -> Option<marrow.StateLease<std.Box<State>>> needs { marrow.Core } {
+    marrow.state_claim<std.Box<State>>(|| std.Box.new<State>(new_state()))
+}
+
+priv fn pressed(id: str) -> bool needs { marrow.Input } {
+    marrow.Input.keybind_just_pressed(marrow.channel_hash(id))
+}
+
+priv fn say(mut st: State, key: str, fallback: str) needs { marrow.Ui } {
+    let _: bool = marrow.Ui.add_client_message(
+        "{\"translate\":\"elytrapitch.message.$key\",\"fallback\":\"$fallback\"}",
+        marrow.CLIENT_MSG_ACTIONBAR | marrow.MSG_FLAG_JSON,
+    )
+    st.warn_wait = WARN_AFTER_MESSAGE
+}
+
+/// `yaw` in `-180..180`.
+pub fn wrap_degrees(yaw: f32) -> f32 {
+    yaw - 360.0f32 * std.f32.floor((yaw + 180.0f32) / 360.0f32)
+}
+
+/// The first letter of the direction the player faces.
+pub fn facing(yaw: f32) -> str {
+    let quarter: i32 = std.f32.floor(wrap_degrees(yaw) / 90.0f32 + 0.5f32).to_i32()
+    if quarter == 0i32 { return "S" }
+    if quarter == 1i32 { return "W" }
+    if quarter == -1i32 { return "E" }
+    "N"
+}
+
+/// One decimal of `left / max` as a percentage, rounded half up.
+pub fn percent(left: u32, max: u32) -> str {
+    let tenths: u64 = (left.to_u64() * 2000u64 + max.to_u64()) / (max.to_u64() * 2u64)
+    "${tenths / 10u64}.${tenths % 10u64}%"
+}
+
+priv fn magnitude(v: i32) -> i32 {
+    if v < 0i32 { -v } else { v }
+}
+
+priv fn sea_level(at: marrow.Vec3d) -> i32 needs { marrow.WorldRead } {
+    let dim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
+    let x: i32 = std.f64.floor(at.x).to_i32()
+    let z: i32 = std.f64.floor(at.z).to_i32()
+    match marrow.WorldRead.biome_climate_at(dim, x, at.y.to_i32(), z) {
+        .Some(c) => c.sea_level,
+        .None => 63i32,
+    }
+}
+
+/// Blocks per second, from the way flown since the last tick.
+priv fn speed(from: Option<marrow.Vec3d>, to: marrow.Vec3d) -> i32 {
+    let .Some(a) = from else { return 0i32 }
+    let dx: f64 = to.x - a.x
+    let dy: f64 = to.y - a.y
+    let dz: f64 = to.z - a.z
+    (std.f64.sqrt(dx * dx + dy * dy + dz * dz) * 20.0f64).to_i32()
+}
+
+/// Builds the HUD line and the durability warning of one tick of flight.
+priv fn show(mut st: State, s: Settings, look: Look, yaw: f32, pitch_now: f32) needs { marrow.WorldRead, marrow.Ui } {
+    let pose: Option<(marrow.Vec3d, f32, f32)> = marrow.WorldRead.player_pose(marrow.LOCAL_PLAYER_ID)
+    let at: marrow.Vec3d = match pose {
+        .Some((pos, _, _)) => pos,
+        .None => marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID),
+    }
+    let pitch: i32 = pitch_now.to_i32()
+    let line: str = "$pitch°"
+    if st.locked {
+        line = "($pitch°)"
+    }
+    if look.yaw {
+        let shown: i32 = wrap_degrees(yaw).to_i32()
+        line.push("${look.gap}$shown°")
+    }
+    if look.altitude {
+        let above: i32 = at.y.to_i32() - sea_level(at)
+        line.push("${look.gap}${above}m")
+    }
+    if look.velocity {
+        let v: i32 = speed(st.from, at)
+        line.push("${look.gap}$v㎧")
+    }
+    if look.direction {
+        line.push("${look.gap}${facing(yaw)}")
+    }
+    st.from = .Some(at)
+
+    st.item = marrow.item_view_empty()
+    let chest: marrow.StackHandle = marrow.WorldRead.player_slot_get(marrow.LOCAL_PLAYER_ID, CHEST_SLOT)
+    if marrow.stack_is(chest, "minecraft:elytra") {
+        let details: Option<marrow.ItemDetails> = marrow.WorldRead.player_item_details(marrow.LOCAL_PLAYER_ID, CHEST_SLOT)
+        if look.item {
+            st.item.id = "minecraft:elytra"
+            st.item.count = 1u32
+            st.item.key = marrow.stack_handle_icon_key(chest)
+            st.item.glint = match details {
+                .Some(d) => d.enchant_count > 0u32,
+                .None => false,
+            }
+        }
+        if details is .Some(d) && d.max_damage > 0u32 {
+            let left: u32 = if d.damage < d.max_damage { d.max_damage - d.damage } else { 0u32 }
+            if left.to_f32() / d.max_damage.to_f32() < s.threshold && st.warn_wait == 0u32 {
+                let _: bool = marrow.Ui.add_client_message(s.warning, marrow.CLIENT_MSG_ACTIONBAR | marrow.MSG_FLAG_JSON)
+                st.warn_wait = WARN_EVERY
+            }
+            if look.durability {
+                if s.percent {
+                    line.push("${look.gap}${percent(left, d.max_damage)}")
+                } else if d.damage > 0u32 {
+                    line.push("${look.gap}-${d.damage}")
+                } else {
+                    line.push("${look.gap}0")
+                }
+            }
+        }
+    }
+
+    let best: f32 = if pitch > 0i32 { s.descend } else { s.ascend }
+    if look.indicator && magnitude(magnitude(pitch) - magnitude(best.to_i32())) <= s.width {
+        line = "[ $line ]"
+    }
+    st.place = look.place
+    st.rgba = look.rgba
+    st.shadow = look.shadow
+    st.line = line
+}
+
+priv fn step(mut st: State, keys: Keys, vitals: Option<marrow.PlayerVitals>) needs { marrow.Input, marrow.InputWrite, marrow.Ui, marrow.Save, marrow.WorldRead, marrow.Gpu } {
+    let flying: bool = match vitals {
+        .Some(v) => (v.flags & marrow.PLAYER_FLAG_FALL_FLYING) != 0u32,
+        .None => false,
+    }
+    if st.warn_wait > 0u32 {
+        st.warn_wait -= 1u32
+    }
+    if keys.hud {
+        st.hud_off = !st.hud_off
+        if st.hud_off {
+            say(mut st, "hud_hidden", "Flight HUD Hidden")
+        } else {
+            say(mut st, "hud_visible", "Flight HUD Visible")
+        }
+    }
+    if keys.lock {
+        st.locked = !st.locked
+        if st.locked {
+            say(mut st, "locked", "Flight Pitch Locked")
+        } else {
+            say(mut st, "unlocked", "Flight Pitch Unlocked")
+        }
+    }
+    if !flying {
+        st.in_flight = false
+        st.from = .None
+        st.line = ""
+        if !(keys.lock && st.locked) {
+            return
+        }
+    }
+    if st.settings.is_none() {
+        st.settings = .Some(load_settings())
+    }
+    let .Some(s) = st.settings.take() else { return }
+    let (yaw, pitch): (f32, f32) = marrow.Input.view_angles()
+    if keys.lock && st.locked {
+        st.locked_pitch = pitch
+    }
+    if flying {
+        let target: f32 = pitch
+        if st.locked {
+            if !st.in_flight {
+                st.locked_pitch = pitch
+                st.in_flight = true
+            }
+            target = st.locked_pitch
+        }
+        if keys.ascend { target = s.ascend }
+        if keys.descend { target = s.descend }
+        if keys.glide { target = s.glide }
+        if st.locked {
+            st.locked_pitch = target
+        }
+        if std.f32.abs(target - pitch) > 0.001f32 {
+            marrow.InputWrite.turn_view(0.0f32, target - pitch)
+        }
+        if st.hud_off {
+            st.line = ""
+        } else if marrow.Gpu.camera_state().camera_type == marrow.CAMERA_TYPE_FIRST_PERSON {
+            show(mut st, s, s.first, yaw, target)
+        } else {
+            show(mut st, s, s.third, yaw, target)
+        }
+    }
+    st.settings = .Some(move s)
+}
+
+pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.InputWrite, marrow.Ui, marrow.Save, marrow.WorldRead, marrow.Gpu } {
+    let keys: Keys = Keys {
+        hud: pressed("elytrapitch:toggle_hud")
+        lock: pressed("elytrapitch:lock_pitch")
+        ascend: pressed("elytrapitch:ascend")
+        descend: pressed("elytrapitch:descend")
+        glide: pressed("elytrapitch:glide")
+    }
+    let vitals: Option<marrow.PlayerVitals> = marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID)
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let sl: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    step(mut sl[0u64], keys, vitals)
+}
+
+priv fn draw(st: State) needs { marrow.Ui } {
+    let (width, height): (f32, f32) = marrow.Ui.viewport()
+    let flags: u8 = if st.shadow { marrow.GLYPH_FLAG_SHADOW } else { 0u8 }
+    let text: f32 = marrow.Ui.measure_text(st.line, 0u8, 1.0f32, 0u8)
+    let y: f32 = if st.place == 0u8 {
+        height - 90.0f32
+    } else if st.place == 1u8 {
+        std.f32.floor(height / 2.0f32) - 45.0f32
+    } else {
+        45.0f32
+    }
+    if st.item.count > 0u32 {
+        let x: f32 = std.f32.floor((width - 16.0f32) / 2.0f32)
+        marrow.Ui.item("elytrapitch.item", st.item, marrow.Rect { x, y: y - 16.0f32, w: 16.0f32, h: 16.0f32 })
+    }
+    marrow.Ui.glyph_run("elytrapitch.line", st.line, std.f32.floor((width - text) / 2.0f32), y, 0u8, 1.0f32, st.rgba, flags)
+}
+
+priv fn settings_frame(mut st: State) needs { marrow.Ui, marrow.Input, marrow.Assets, marrow.Save } {
+    let .Some(menu) = st.menu.take() else { return }
+    match kit_vanilla.config_screen(mut menu.ui, menu.schema, mut menu.store) {
+        .Saved => {
+            for i in 0u64..menu.schema.fields.len() {
+                marrow.Save.cfg_set(menu.schema.fields[i].key, menu.store.values[i])
+            }
+            let _: bool = marrow.Save.cfg_flush()
+            st.settings = .None
+            let _: bool = marrow.Ui.close_local_screen()
+        }
+        .Closed => {
+            let _: bool = marrow.Ui.close_local_screen()
+        }
+        .Extra(_) => st.menu = .Some(move menu),
+        .None => st.menu = .Some(move menu),
+    }
+}
+
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, marrow.Save } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let sl: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    if marrow.Ui.gui_screen_open() && marrow.Ui.gui_screen_id() == SETTINGS_SCREEN.to_u32() {
+        settings_frame(mut sl[0u64])
+    } else if sl[0u64].line.len() > 0u64 && marrow.Ui.menu_screen_info().is_none() {
+        // Not over an inventory: there it would lie on top of the slots.
+        draw(sl[0u64])
+    }
+}
+
+/// The settings button of the mod list.
+pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui, marrow.Save } {
+    let .Some(ev) = marrow.Ui.screen_event() else { return }
+    if ev.kind != marrow.SCREEN_EVENT_OPEN_CONFIG || ev.target_mod_hash != marrow.channel_hash("elytrapitch") {
+        return
+    }
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let sl: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    if marrow.Ui.open_local_screen_ex(SETTINGS_SCREEN, marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_MENU_BG) {
+        sl[0u64].menu = .Some(menu_new())
+    }
+}
+
+pub fn on_config_reload() needs { marrow.Core } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let sl: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    sl[0u64].settings = .None
+}
+
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop<std.Box<State>>()
+}

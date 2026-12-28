@@ -1,0 +1,411 @@
+namespace elytrapitch
+
+priv fn vec(x: f64, y: f64, z: f64) -> marrow.Vec3d {
+    marrow.Vec3d { x, y, z }
+}
+
+priv fn fly(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, flying: bool) {
+    let v: marrow.PlayerVitals = marrow.player_vitals_empty()
+    v.health = 20.0f32
+    v.max_health = 20.0f32
+    v.flags = if flying { marrow.PLAYER_FLAG_FALL_FLYING } else { 0u32 }
+    marrow.sim_set_player_vitals(s, marrow.LOCAL_PLAYER_ID, .Some(v))
+}
+
+/// An elytra on the chest with `damage` of 432 used up.
+priv fn wear(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, damage: u32) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.players[0u64].inv[38u64] = marrow.StackHandle {
+            key: resource.key_from_bits(marrow.channel_hash("minecraft:elytra")), amount: 1i64, aux_val: 0u64,
+        }
+    })
+    let none: [marrow.ItemEnchantment; 0] = []
+    let no_text: [str; 0] = []
+    marrow.sim_set_player_item_details(s, marrow.LOCAL_PLAYER_ID, 38u16,
+        marrow.sim_item_details_new(1u32, damage, 432u32, 0u64, 0u32, "", "", none, no_text, "", "", no_text))
+}
+
+/// A player gliding with a fresh elytra, looking down at 12.4 degrees.
+priv fn world() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let _ = marrow.sim_add_player(s, marrow.LOCAL_PLAYER_ID, 0i32, vec(0.0f64, 100.0f64, 0.0f64))
+    fly(s, true)
+    aim(s, 0.0f32, 12.4f32)
+    wear(s, 0u32)
+    s
+}
+
+priv fn aim(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, yaw: f32, pitch: f32) {
+    marrow.sim_set_view_angles(s, yaw, pitch)
+}
+
+priv fn pitch() -> f32 needs { marrow.Input } {
+    let (_, p): (f32, f32) = marrow.Input.view_angles()
+    p
+}
+
+/// The view is turned by a difference, so the last bit can differ.
+priv fn near(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.001f32
+}
+
+priv fn move_to(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, at: marrow.Vec3d) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.players[0u64].pos = at
+    })
+}
+
+priv fn third_person(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.camera_state.camera_type = marrow.CAMERA_TYPE_THIRD_PERSON_BACK
+    })
+}
+
+priv fn tick() needs { marrow.Core, marrow.Input, marrow.InputWrite, marrow.Ui, marrow.Save, marrow.WorldRead, marrow.Gpu } {
+    on_client_tick()
+}
+
+priv fn press(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, key: str) needs { marrow.Core, marrow.Input, marrow.InputWrite, marrow.Ui, marrow.Save, marrow.WorldRead, marrow.Gpu } {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        marrow.sim_tap_keybind(mut st, marrow.channel_hash("elytrapitch:$key"))
+    })
+    on_client_tick()
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.keybinds.just_pressed.clear()
+    })
+}
+
+/// The HUD line of one frame, `""` when nothing is drawn.
+priv fn drawn(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> str needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, marrow.Save } {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.glyphs.clear()
+        st.item_draws.clear()
+    })
+    on_hud_2d()
+    std.sync.Shared.with_mutex<marrow.SimState, str>(s, |mut st: marrow.SimState| -> str {
+        let out: str = ""
+        for g in st.glyphs { out.push(g.content) }
+        out
+    })
+}
+
+priv fn messages(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> str {
+    std.sync.Shared.with_mutex<marrow.SimState, str>(s, |mut st: marrow.SimState| -> str {
+        let out: str = ""
+        for i in 0u64..st.local_messages.len() {
+            out.push("${st.local_messages[i].text};")
+        }
+        st.local_messages.clear()
+        out
+    })
+}
+
+priv fn count(text: str, part: str) -> u64 {
+    let a: [u8] = text
+    let b: [u8] = part
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i + b.len() <= a.len() {
+        if a[i..i + b.len()] == b { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+priv fn set(key: str, value: str) needs { marrow.Core, marrow.Save } {
+    marrow.Save.cfg_set(key, value)
+    on_config_reload()
+}
+
+test "the pitch is shown only while gliding, at the bottom centre" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        tick()
+        assert drawn(s) == "12°"
+        let (w, h): (f32, f32) = marrow.Ui.viewport()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            assert st.glyphs[0u64].y == h - 90.0f32
+            assert st.glyphs[0u64].x < w / 2.0f32
+            assert st.item_draws.len() == 0u64
+        })
+        fly(s, false)
+        tick()
+        assert drawn(s) == ""
+        on_shutdown()
+    }
+}
+
+test "the brackets mark a pitch within 5 degrees of the best angle" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        aim(s, 0.0f32, 35.0f32)
+        tick()
+        assert drawn(s) == "[ 35° ]"
+        aim(s, 0.0f32, 34.9f32)
+        tick()
+        assert drawn(s) == "34°"
+        aim(s, 0.0f32, -45.5f32)
+        tick()
+        assert drawn(s) == "[ -45° ]"
+        aim(s, 0.0f32, -46.0f32)
+        tick()
+        assert drawn(s) == "-46°"
+        set("optimalIndicatorFP", "false")
+        aim(s, 0.0f32, 40.0f32)
+        tick()
+        assert drawn(s) == "40°"
+        on_shutdown()
+    }
+}
+
+test "third person has its own settings" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        set("showDirectionTP", "true")
+        set("hudDelimiterTP", "|")
+        set("textColorTP", "#102030")
+        third_person(s)
+        tick()
+        assert drawn(s) == "12° | S"
+        let (_, h): (f32, f32) = marrow.Ui.viewport()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            assert st.glyphs[0u64].y == std.f32.floor(h / 2.0f32) - 45.0f32
+            assert st.glyphs[0u64].rgba == 0x102030FFu32
+        })
+        on_shutdown()
+    }
+}
+
+test "every part of the line appears in upstream's order" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        set("showYawFP", "true")
+        set("showAltitudeFP", "true")
+        set("showVelocityFP", "true")
+        set("showDirectionFP", "true")
+        set("showDurabilityFP", "true")
+        set("showElytraItemFP", "true")
+        set("screenPositionFP", "TOP_CENTER")
+        wear(s, 100u32)
+        aim(s, 270.0f32, 12.4f32)
+        tick()
+        assert drawn(s) == "12° -90° 37m 0㎧ E 76.9%"
+        move_to(s, vec(1.5f64, 100.0f64, 0.0f64))
+        tick()
+        assert drawn(s) == "12° -90° 37m 30㎧ E 76.9%"
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            assert st.glyphs[0u64].y == 45.0f32
+            assert st.item_draws.len() == 1u64
+            assert st.item_draws[0u64].stack.id == "minecraft:elytra"
+            assert st.item_draws[0u64].bounds.y == 29.0f32
+        })
+        set("durabilityPercentage", "false")
+        tick()
+        assert drawn(s) == "12° -90° 37m 0㎧ E -100"
+        wear(s, 0u32)
+        tick()
+        assert drawn(s) == "12° -90° 37m 0㎧ E 0"
+        on_shutdown()
+    }
+}
+
+test "yaw and direction are right at the exact angles where upstream shows the opposite" {
+    assert wrap_degrees(0.0f32) == 0.0f32
+    assert wrap_degrees(360.0f32) == 0.0f32
+    assert wrap_degrees(180.0f32) == -180.0f32
+    assert wrap_degrees(-270.0f32) == 90.0f32
+    assert facing(0.0f32) == "S"
+    assert facing(90.0f32) == "W"
+    assert facing(-90.0f32) == "E"
+    assert facing(180.0f32) == "N"
+    assert facing(-180.0f32) == "N"
+    assert facing(44.9f32) == "S"
+    assert facing(45.0f32) == "W"
+    assert percent(432u32, 432u32) == "100.0%"
+    assert percent(1u32, 432u32) == "0.2%"
+}
+
+test "the H key hides the HUD and shows it again, with a message" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        press(s, "toggle_hud")
+        assert drawn(s) == ""
+        assert count(messages(s), "elytrapitch.message.hud_hidden") == 1u64
+        press(s, "toggle_hud")
+        assert drawn(s) == "12°"
+        assert count(messages(s), "elytrapitch.message.hud_visible") == 1u64
+        on_shutdown()
+    }
+}
+
+test "the pitch lock holds the pitch in flight and lets go when unlocked" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        press(s, "lock_pitch")
+        assert count(messages(s), "elytrapitch.message.locked") == 1u64
+        assert drawn(s) == "(12°)"
+        aim(s, 30.0f32, -50.0f32)
+        tick()
+        assert near(pitch(), 12.4f32)
+        press(s, "lock_pitch")
+        aim(s, 30.0f32, -50.0f32)
+        tick()
+        assert near(pitch(), -50.0f32)
+        on_shutdown()
+    }
+}
+
+test "a lock set on the ground takes the pitch of the take-off" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        fly(s, false)
+        press(s, "lock_pitch")
+        aim(s, 0.0f32, 20.0f32)
+        tick()
+        assert near(pitch(), 20.0f32)
+        fly(s, true)
+        tick()
+        aim(s, 0.0f32, -30.0f32)
+        tick()
+        assert near(pitch(), 20.0f32)
+        // Landing ends the hold; the next flight takes the new pitch.
+        fly(s, false)
+        tick()
+        aim(s, 0.0f32, 5.0f32)
+        fly(s, true)
+        tick()
+        assert near(pitch(), 5.0f32)
+        on_shutdown()
+    }
+}
+
+test "the snap keys turn the view in flight and move the lock" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        press(s, "ascend")
+        assert near(pitch(), -40.0f32)
+        assert drawn(s) == "[ -40° ]"
+        press(s, "descend")
+        assert near(pitch(), 40.0f32)
+        press(s, "glide")
+        assert near(pitch(), 0.0f32)
+        set("descendAngle", "33")
+        press(s, "lock_pitch")
+        press(s, "descend")
+        aim(s, 0.0f32, 1.0f32)
+        tick()
+        assert near(pitch(), 33.0f32)
+        fly(s, false)
+        aim(s, 0.0f32, 7.0f32)
+        press(s, "ascend")
+        assert near(pitch(), 7.0f32)
+        on_shutdown()
+    }
+}
+
+test "the durability warning comes below the threshold, not every frame and not over our own message" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        // 22 of 432 left is just above 5 percent, 21 is below.
+        wear(s, 410u32)
+        tick()
+        assert messages(s) == ""
+        wear(s, 411u32)
+        for _ in 0u64..30u64 { tick() }
+        assert count(messages(s), "elytrapitch.message.durability") == 3u64
+        press(s, "lock_pitch")
+        for _ in 0u64..39u64 { tick() }
+        let seen: str = messages(s)
+        assert count(seen, "elytrapitch.message.locked") == 1u64
+        assert count(seen, "elytrapitch.message.durability") == 0u64
+        tick()
+        assert count(messages(s), "\"color\":\"#BE0000\",\"bold\":true") == 1u64
+        // A hidden HUD gives no warning, as upstream.
+        press(s, "toggle_hud")
+        for _ in 0u64..100u64 { tick() }
+        assert count(messages(s), "elytrapitch.message.durability") == 0u64
+        on_shutdown()
+    }
+}
+
+test "another chest item gives no durability and no warning" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        set("showDurabilityFP", "true")
+        set("showElytraItemFP", "true")
+        wear(s, 431u32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.players[0u64].inv[38u64] = marrow.stack_handle_empty()
+        })
+        tick()
+        assert drawn(s) == "12°"
+        assert messages(s) == ""
+        on_shutdown()
+    }
+}
+
+test "wrong settings fall back to upstream's defaults" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        set("textColorFP", "red")
+        set("screenPositionFP", "LEFT")
+        set("ascendAngle", "-500")
+        press(s, "ascend")
+        assert near(pitch(), -40.0f32)
+        drawn(s)
+        let (_, h): (f32, f32) = marrow.Ui.viewport()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            assert st.glyphs[0u64].rgba == 0xFFFFFFFFu32
+            assert st.glyphs[0u64].y == h - 90.0f32
+        })
+        assert rgb("BE0000", 1u32) == 0xBE0000u32
+        assert rgb("#be000", 1u32) == 1u32
+        assert rgb("", 1u32) == 1u32
+        on_shutdown()
+    }
+}
+
+test "the settings screen holds all of upstream's options" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        let menu = menu_new()
+        assert menu.schema.fields.len() == 30u64
+        assert menu.store.values.len() == 30u64
+        on_shutdown()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn idle_tick() needs { marrow.Core, marrow.Input, marrow.InputWrite, marrow.Ui, marrow.Save, marrow.WorldRead, marrow.Gpu } {
+    on_client_tick()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn a_frame() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, marrow.Save } {
+    on_hud_2d()
+}
+
+test "walking costs no allocation in a tick or a frame" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        fly(s, false)
+        tick()
+        on_hud_2d()
+        idle_tick()
+        a_frame()
+        on_shutdown()
+    }
+}
